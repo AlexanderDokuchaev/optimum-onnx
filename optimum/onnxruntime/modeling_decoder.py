@@ -764,3 +764,10 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
 
     def _prepare_cache_for_generation(self, *args, **kwargs):
         return
+
+    # https://github.com/huggingface/transformers/blob/v5.5.0/src/transformers/generation/utils.py#L590
+    # if self.is_remote_code() and "cache_position" in set(inspect.signature(self.forward).parameters):
+    #        ^^^^^^^^^^^^^^^^^^^^^
+    # TypeError: ORTModelForCausalLM.is_remote_code() takes 0 positional arguments but 1 was given
+    def is_remote_code(self):
+        return True
