@@ -397,11 +397,16 @@ def find_packed_sequence_indices_patched(position_ids: torch.Tensor) -> torch.Te
 
 if is_transformers_version(">=", "4.53"):
     _prepare_padding_mask_slice = "_slice" in inspect.signature(prepare_padding_mask).parameters
+    # Starting from transformers 5.5, the mask interface passes `q_length`/`q_offset` (integers)
+    # instead of `cache_position` (a tensor). We select the matching implementation accordingly.
+    _sdpa_mask_uses_q_length = "q_length" in inspect.signature(sdpa_mask).parameters
 else:
     _prepare_padding_mask_slice = False
+    _sdpa_mask_uses_q_length = False
 
 
-# Custom vectorized implementation of sdpa_mask without using vmap
+# Custom vectorized implementation of sdpa_mask without using vmap, for transformers < 5.5.
+# See https://github.com/huggingface/transformers/blob/v4.53.0/src/transformers/masking_utils.py#L364
 def sdpa_mask_without_vmap(
     batch_size: int,
     cache_position: torch.Tensor,
@@ -445,11 +450,60 @@ def sdpa_mask_without_vmap(
     return causal_mask
 
 
+# Custom vectorized implementation of sdpa_mask without using vmap, for transformers >= 5.5.
+# Starting from transformers 5.5, the mask interface passes `q_length`/`q_offset` (integers) and
+# `device` instead of `cache_position` (a tensor), and `prepare_padding_mask` no longer takes `_slice`.
+# See https://github.com/huggingface/transformers/blob/v5.5.0/src/transformers/masking_utils.py#L545
+def sdpa_mask_without_vmap_q_length(
+    batch_size: int,
+    q_length: int,
+    kv_length: int,
+    q_offset: int = 0,
+    kv_offset: int = 0,
+    mask_function: Callable | None = None,
+    attention_mask: torch.Tensor | None = None,
+    local_size: int | None = None,
+    allow_is_causal_skip: bool = True,
+    device: torch.device | str | None = None,
+    **kwargs,
+) -> torch.Tensor | None:
+    if mask_function is None:
+        mask_function = causal_mask_function
+
+    if device is None:
+        device = attention_mask.device if attention_mask is not None else torch.device("cpu")
+
+    # Potentially pad the 2D mask
+    padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
+
+    # Under specific conditions, we can avoid materializing the mask, instead relying on the `is_causal` argument
+    if allow_is_causal_skip and _ignore_causal_mask_sdpa(padding_mask, q_length, kv_length, kv_offset, local_size):
+        return None
+
+    # Potentially add the padding 2D mask
+    if padding_mask is not None:
+        mask_function = and_masks(mask_function, padding_mask_function(padding_mask))
+
+    # Create broadcatable indices
+    q_indices = (torch.arange(q_length, dtype=torch.long, device=device) + q_offset)[None, None, :, None]
+    head_indices = torch.arange(1, dtype=torch.long, device=device)[None, :, None, None]
+    batch_indices = torch.arange(batch_size, dtype=torch.long, device=device)[:, None, None, None]
+    kv_indices = torch.arange(kv_length, dtype=torch.long, device=device)[None, None, None, :] + kv_offset
+    # Apply mask function element-wise through broadcasting
+    causal_mask = mask_function(batch_indices, head_indices, q_indices, kv_indices)
+    # Expand the mask to match batch size and query length if they weren't used in the mask function
+    causal_mask = causal_mask.expand(batch_size, -1, q_length, kv_length)
+
+    return causal_mask
+
+
 # Adapted from https://github.com/huggingface/transformers/blob/v4.53.0/src/transformers/masking_utils.py#L433
+# and https://github.com/huggingface/transformers/blob/v5.5.0/src/transformers/masking_utils.py#L590
 def eager_mask_without_vmap(*args, **kwargs) -> torch.Tensor:
     kwargs.pop("allow_is_causal_skip", None)
     dtype = kwargs.get("dtype", torch.float32)
-    mask = sdpa_mask_without_vmap(*args, allow_is_causal_skip=False, **kwargs)
+    sdpa_mask_fn = sdpa_mask_without_vmap_q_length if _sdpa_mask_uses_q_length else sdpa_mask_without_vmap
+    mask = sdpa_mask_fn(*args, allow_is_causal_skip=False, **kwargs)
     mask = torch.where(mask, torch.tensor(0.0, device=mask.device, dtype=dtype), torch.finfo(dtype).min)
     return mask
 
@@ -689,8 +743,11 @@ class ModelPatcher:
 
         # This is a workaround for mask generation in transformers >= 4.53.
         # The masking process uses vmap which is not traceable by TorchScript.
+        # transformers >= 5.5 changed the mask interface signature from `cache_position` (a tensor)
+        # to `q_length`/`q_offset` (integers), so we select the matching implementation.
         if is_transformers_version(">=", "4.53"):
-            ALL_MASK_ATTENTION_FUNCTIONS.register("sdpa", sdpa_mask_without_vmap)
+            sdpa_mask_fn = sdpa_mask_without_vmap_q_length if _sdpa_mask_uses_q_length else sdpa_mask_without_vmap
+            ALL_MASK_ATTENTION_FUNCTIONS.register("sdpa", sdpa_mask_fn)
             ALL_MASK_ATTENTION_FUNCTIONS.register("eager", eager_mask_without_vmap)
 
         # This is a workaround for the find_packed_sequence_indices function in transformers which
