@@ -771,3 +771,7 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
     # TypeError: ORTModelForCausalLM.is_remote_code() takes 0 positional arguments but 1 was given
     def is_remote_code(self):
         return True
+
+    def get_experts_implementation(self) -> dict[str, str]:
+        # Called by GenerationMixin in transformers>=5.15; the FX graph has no switchable MoE experts.
+        return {}
